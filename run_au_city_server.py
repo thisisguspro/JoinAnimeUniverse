@@ -40,7 +40,7 @@ _load_env_defaults(ROOT / ".env", allowed_keys={"TRIPO_API_KEY"})
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, PlainTextResponse, Response
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from antonella.api.routes_au_city import phase_manager, router as au_city_router
@@ -61,6 +61,13 @@ async def security_and_dotfile_gate(request: Request, call_next):
     ):
         return PlainTextResponse("Not found", status_code=404)
 
+    # Canonicalize 127.0.0.1 browser visits -> localhost so Google OAuth Origin checks pass automatically
+    host_hdr = (request.headers.get("host") or "").strip().lower()
+    if request.method == "GET" and host_hdr.startswith("127.0.0.1") and not low_path.startswith(("/api/", "/assets/", "/models/", "/images/", "/textures/")):
+        target_host = host_hdr.replace("127.0.0.1", "localhost", 1)
+        qs = f"?{request.url.query}" if request.url.query else ""
+        return RedirectResponse(url=f"{request.url.scheme}://{target_host}{request.url.path}{qs}", status_code=307)
+
     response: Response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
@@ -69,12 +76,12 @@ async def security_and_dotfile_gate(request: Request, call_next):
     response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://accounts.google.com; "
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://accounts.google.com https://apis.google.com https://www.gstatic.com; "
         "style-src 'self' 'unsafe-inline' https://accounts.google.com https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com data:; "
         "img-src 'self' https: data: blob:; "
-        "connect-src 'self' https://accounts.google.com https://oauth2.googleapis.com ws: wss: blob: data: https:; "
-        "frame-src https://accounts.google.com https://www.youtube.com; "
+        "connect-src 'self' https://accounts.google.com https://oauth2.googleapis.com https://www.googleapis.com ws: wss: blob: data: https:; "
+        "frame-src https://accounts.google.com https://content.googleapis.com https://www.youtube.com; "
         "frame-ancestors 'none';"
     )
     return response
@@ -92,6 +99,8 @@ _cors_origins = [
             "http://localhost:5173",
             "http://127.0.0.1:8000",
             "http://localhost:8000",
+            "http://127.0.0.1:8010",
+            "http://localhost:8010",
         ]
     )
     if origin and origin.strip()

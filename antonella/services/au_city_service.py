@@ -88,6 +88,7 @@ ALLOWED_CITY_STYLES: Tuple[str, ...] = (
     "aurora_crystal_kyoto",
     "solarpunk_eden_gardens",
     "astral_eclipse_observatory",
+    "comic_rivals_2099",
 )
 
 # Exact 10 districts from https://anime-universe-hero.vercel.app/ + Central Landmarks
@@ -512,6 +513,7 @@ _RAW_SHOP_CATALOG: List[Dict[str, Any]] = [
     {"id": "au_city_skin_aurora_crystal_kyoto", "name": "Aurora Crystal Ice-Palace City Skin", "category": "city_skin", "style_id": "aurora_crystal_kyoto", "style_tier": "tokyo_loft", "price_zc": 0, "price_au": 26, "currency": "au", "tradeable": False, "model": "", "desc": "Glacier prism cathedrals, crystalline ice spires, dancing northern lights sky ribbons & gentle winter snowfall."},
     {"id": "au_city_skin_solarpunk_eden_gardens", "name": "Solarpunk Hanging Sky-Gardens Skin", "category": "city_skin", "style_id": "solarpunk_eden_gardens", "style_tier": "zen_wood", "price_zc": 0, "price_au": 24, "currency": "au", "tradeable": False, "model": "", "desc": "Sunlit ivory terraces crowned with brass pergolas, cascading emerald vines, golden sky rings & sunlit pollen petals."},
     {"id": "au_city_skin_astral_eclipse_observatory", "name": "Astral Starlight Observatory City Skin", "category": "city_skin", "style_id": "astral_eclipse_observatory", "style_tier": "imperial_gold", "price_zc": 0, "price_au": 30, "currency": "au", "tradeable": False, "model": "", "desc": "Midnight velvet observatory domes topped with golden brass armillary spheres beneath a colossal ringed cosmic planet."},
+    {"id": "au_city_skin_comic_rivals_2099", "name": "Heroic Comic Rivals 2099 City Skin", "category": "city_skin", "style_id": "comic_rivals_2099", "style_tier": "shibuya_neon", "price_zc": 0, "price_au": 26, "currency": "au", "tradeable": False, "model": "", "desc": "Marvel Rivals-inspired comic-book art style: bold black India-ink outlines, painterly 3-step cel shading with Ben-Day halftone shadow dots, electric cyan & crimson hero rim glow, angular heroic rooftops & comic spark energy."},
 ]
 
 AU_SHOP_CATALOG: List[Dict[str, Any]] = [
@@ -1280,17 +1282,31 @@ class AuCityService:
 
     # ---------- Auth & Profile ----------
     def verify_google_id_token(self, id_token: str) -> Dict[str, Any]:
-        """Verify a Google ID token via Google's tokeninfo endpoint."""
+        """Verify a Google ID token via Google's tokeninfo endpoint with secondary fallback."""
         tok = (id_token or "").strip()
         if not tok:
             raise ValueError("Missing Google id_token.")
-        url = f"https://oauth2.googleapis.com/tokeninfo?id_token={urllib.parse.quote(tok)}"
-        req = urllib.request.Request(url, headers={"User-Agent": "AnimeUniverseCity/1.0"})
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            raise ValueError(f"Google token verification failed ({e.code}).") from e
+        encoded = urllib.parse.quote(tok)
+        endpoints = (
+            f"https://oauth2.googleapis.com/tokeninfo?id_token={encoded}",
+            f"https://www.googleapis.com/oauth2/v3/tokeninfo?id_token={encoded}",
+        )
+        data: Optional[Dict[str, Any]] = None
+        last_err = ""
+        for url in endpoints:
+            req = urllib.request.Request(url, headers={"User-Agent": "AnimeUniverseCity/1.0"})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    break
+            except urllib.error.HTTPError as e:
+                last_err = f"Google token verification failed ({e.code})."
+                if e.code in (400, 401):
+                    raise ValueError(last_err) from e
+            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as e:
+                last_err = f"Could not reach Google token verification service ({e})."
+        if not data:
+            raise ValueError(last_err or "Google token verification failed.")
         sub = str(data.get("sub") or "").strip()
         email = str(data.get("email") or "").strip().lower()
         if not sub or not email:
@@ -1315,8 +1331,9 @@ class AuCityService:
         safe_display = str(clean_name["clean_text"] or "Versekeeper")[:40]
         admin_flag = is_admin_email(clean_email)
         with self._conn(exclusive=True) as con:
-            row = con.execute("SELECT * FROM au_users WHERE google_sub = ?", (google_sub,)).fetchone()
-            if row:
+            row_raw = con.execute("SELECT * FROM au_users WHERE google_sub = ?", (google_sub,)).fetchone()
+            if row_raw:
+                row = dict(row_raw)
                 user_id = row["user_id"]
                 if int(row.get("banned") or 0) == 1:
                     raise PermissionError(f"Account banned: {row.get('ban_reason') or 'Suspended by administrator.'}")

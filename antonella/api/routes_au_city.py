@@ -226,12 +226,17 @@ def _require_admin(cookie_tok: Optional[str], header_tok: Optional[str]) -> Dict
     return user
 
 
-def _set_session_cookie(response: Response, token: str) -> None:
+def _set_session_cookie(response: Response, token: str, request: Optional[Request] = None) -> None:
+    is_https = False
+    if request is not None:
+        xfp = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        is_https = request.url.scheme == "https" or xfp == "https"
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
         httponly=True,
         samesite="lax",
+        secure=is_https,
         max_age=7 * 86400,
         path="/",
     )
@@ -756,7 +761,7 @@ def update_user_settings(
 
 
 @router.post("/auth/google")
-async def auth_google(body: GoogleAuthReq, response: Response):
+async def auth_google(body: GoogleAuthReq, request: Request, response: Response):
     try:
         claims = await asyncio.to_thread(au_service.verify_google_id_token, body.id_token)
         res = au_service.upsert_google_user_session(claims["sub"], claims["email"], claims["name"])
@@ -764,12 +769,14 @@ async def auth_google(body: GoogleAuthReq, response: Response):
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
-    _set_session_cookie(response, res["session_token"])
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Google sign-in session error: {exc}") from exc
+    _set_session_cookie(response, res["session_token"], request)
     return res
 
 
 @router.post("/auth/local-google-dev")
-def auth_local_google_dev(body: LocalDevAuthReq, response: Response):
+def auth_local_google_dev(body: LocalDevAuthReq, request: Request, response: Response):
     if get_au_city_google_client_id():
         raise HTTPException(status_code=403, detail="Live Google Sign-In is active; use Google Sign-In.")
     email = (body.email or "dev.versekeeper@animeuniverse.local").strip().lower()
@@ -778,7 +785,7 @@ def auth_local_google_dev(body: LocalDevAuthReq, response: Response):
         res = au_service.upsert_google_user_session(sub, email, body.display_name or email.split("@")[0])
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    _set_session_cookie(response, res["session_token"])
+    _set_session_cookie(response, res["session_token"], request)
     return res
 
 
