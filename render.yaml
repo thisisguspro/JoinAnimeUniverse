@@ -19,6 +19,8 @@ services:
         value: 522056527000-purgeh9b49nrjsrbdner2f7vh1mecq1k.apps.googleusercontent.com
       - key: TRIPO_API_KEY
         sync: false
+      - key: AU_CITY_SITE_PASSWORD
+        sync: false
 
 databases:
   - name: joinanimeuniverse-db

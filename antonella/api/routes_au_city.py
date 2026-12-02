@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import math
 import os
 import re
 import secrets
 import threading
+import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Body, Cookie, File, Header, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
@@ -1420,8 +1423,28 @@ async def admin_set_world_time(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _verify_ws_site_gate(websocket: WebSocket) -> bool:
+    site_pw = (os.getenv("AU_CITY_SITE_PASSWORD") or "").strip()
+    if not site_pw:
+        return True
+    raw = (websocket.cookies.get("au_site_gate") or "").strip()
+    parts = raw.split(".")
+    if len(parts) != 3 or parts[0] != "v1" or not parts[1].isdigit():
+        return False
+    ts = int(parts[1])
+    now = int(time.time())
+    if ts > now + 300 or (now - ts) > (60 * 60 * 24 * 30):
+        return False
+    secret = hashlib.sha256(f"au-city-site-gate-v1:{site_pw}".encode("utf-8")).digest()
+    expected_sig = hmac.new(secret, f"v1.{ts}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(parts[2], expected_sig)
+
+
 @router.websocket("/ws")
 async def au_city_ws(websocket: WebSocket):
+    if not _verify_ws_site_gate(websocket):
+        await websocket.close(code=4401)
+        return
     tok = (websocket.query_params.get("token") or websocket.cookies.get(SESSION_COOKIE_NAME) or "").strip()
     user = au_service.get_user_by_token(tok)
     if not user:

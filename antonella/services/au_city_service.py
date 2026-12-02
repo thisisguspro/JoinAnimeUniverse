@@ -1227,6 +1227,11 @@ class AuCityService:
                         (json.dumps(cur_s), now, lr["user_id"]),
                     )
 
+            # Ensure founder/admin accounts (gmromeu13@gmail.com) are promoted and receive idempotent 10,000 ZC + 10,000 AU grant
+            admin_rows = con.execute("SELECT * FROM au_users WHERE LOWER(email) = 'gmromeu13@gmail.com'").fetchall()
+            for ar in admin_rows:
+                self._activate_admin_if_needed(con, dict(ar), now)
+
     @staticmethod
     def _format_mute_remaining(muted_until: float, now: float) -> str:
         rem_sec = max(1, int(math.ceil(muted_until - now)))
@@ -1238,32 +1243,60 @@ class AuCityService:
             return f"{mins}m {secs}s"
         return f"{rem_sec}s"
 
+    FOUNDER_10K_GRANT_REASON = "founder_grant_10k_both_coins_v1"
+
     def _activate_admin_if_needed(self, con: _AuDbConn, user_row: Dict[str, Any], now: float) -> None:
-        """Promote ADMIN_EMAILS accounts to is_admin=1 and credit 10x budget on first activation."""
+        """Promote ADMIN_EMAILS accounts to is_admin=1, credit 10x budget on first activation, and grant 10,000 ZC + 10,000 AU."""
         email = str(user_row.get("email") or "").strip().lower()
         if not is_admin_email(email):
             return
-        if int(user_row.get("is_admin") or 0) == 1:
-            return
-        budget = compute_10x_catalog_budget()
+        user_id = str(user_row["user_id"])
         cur_zc = int(user_row.get("zencoins") or 0)
         cur_au = int(user_row.get("au_coins") or 0)
-        delta_zc = max(0, budget["zencoins"] - cur_zc)
-        delta_au = max(0, budget["au_coins"] - cur_au)
-        user_id = str(user_row["user_id"])
-        con.execute(
-            "UPDATE au_users SET is_admin = 1, zencoins = ?, au_coins = ?, updated_at = ? WHERE user_id = ?",
-            (cur_zc + delta_zc, cur_au + delta_au, now, user_id),
-        )
-        if delta_zc > 0:
+        was_admin = int(user_row.get("is_admin") or 0) == 1
+
+        if not was_admin:
+            budget = compute_10x_catalog_budget()
+            delta_zc = max(0, budget["zencoins"] - cur_zc)
+            delta_au = max(0, budget["au_coins"] - cur_au)
+            cur_zc += delta_zc
+            cur_au += delta_au
             con.execute(
-                "INSERT INTO au_ledger (tx_id, user_id, currency, delta, reason, created_at) VALUES (?, ?, 'zencoins', ?, 'admin_10x_test_budget', ?)",
-                ("tx_" + secrets.token_hex(6), user_id, delta_zc, now),
+                "UPDATE au_users SET is_admin = 1, zencoins = ?, au_coins = ?, updated_at = ? WHERE user_id = ?",
+                (cur_zc, cur_au, now, user_id),
             )
-        if delta_au > 0:
+            if delta_zc > 0:
+                con.execute(
+                    "INSERT INTO au_ledger (tx_id, user_id, currency, delta, reason, created_at) VALUES (?, ?, 'zencoins', ?, 'admin_10x_test_budget', ?)",
+                    ("tx_" + secrets.token_hex(6), user_id, delta_zc, now),
+                )
+            if delta_au > 0:
+                con.execute(
+                    "INSERT INTO au_ledger (tx_id, user_id, currency, delta, reason, created_at) VALUES (?, ?, 'au_coins', ?, 'admin_10x_test_budget', ?)",
+                    ("tx_" + secrets.token_hex(6), user_id, delta_au, now),
+                )
+
+        # Idempotent 10,000 Zencoins + 10,000 AU Coins founder grant (runs once per account across SQLite & Render PostgreSQL)
+        already_granted = con.execute(
+            "SELECT 1 FROM au_ledger WHERE user_id = ? AND reason = ? LIMIT 1",
+            (user_id, self.FOUNDER_10K_GRANT_REASON),
+        ).fetchone()
+        if not already_granted:
+            new_zc = max(10000, cur_zc + 10000)
+            new_au = max(10000, cur_au + 10000)
+            actual_d_zc = new_zc - cur_zc
+            actual_d_au = new_au - cur_au
             con.execute(
-                "INSERT INTO au_ledger (tx_id, user_id, currency, delta, reason, created_at) VALUES (?, ?, 'au_coins', ?, 'admin_10x_test_budget', ?)",
-                ("tx_" + secrets.token_hex(6), user_id, delta_au, now),
+                "UPDATE au_users SET is_admin = 1, zencoins = ?, au_coins = ?, updated_at = ? WHERE user_id = ?",
+                (new_zc, new_au, now, user_id),
+            )
+            con.execute(
+                "INSERT INTO au_ledger (tx_id, user_id, currency, delta, reason, created_at) VALUES (?, ?, 'zencoins', ?, ?, ?)",
+                ("tx_" + secrets.token_hex(6), user_id, actual_d_zc, self.FOUNDER_10K_GRANT_REASON, now),
+            )
+            con.execute(
+                "INSERT INTO au_ledger (tx_id, user_id, currency, delta, reason, created_at) VALUES (?, ?, 'au_coins', ?, ?, ?)",
+                ("tx_" + secrets.token_hex(6), user_id, actual_d_au, self.FOUNDER_10K_GRANT_REASON, now),
             )
 
     def _log_admin_action(
@@ -1420,12 +1453,21 @@ class AuCityService:
             u = con.execute("SELECT * FROM au_users WHERE user_id = ?", (user_id,)).fetchone()
         if not u:
             return None
-        if is_admin_email(u.get("email")) and int(u.get("is_admin") or 0) == 0:
-            now = time.time()
-            with self._conn(exclusive=True) as con:
-                fresh_u = con.execute("SELECT * FROM au_users WHERE user_id = ?", (user_id,)).fetchone()
-                if fresh_u:
-                    self._activate_admin_if_needed(con, fresh_u, now)
+        if is_admin_email(u.get("email")):
+            needs_sync = int(u.get("is_admin") or 0) == 0
+            if not needs_sync:
+                with self._conn() as con:
+                    has_grant = con.execute(
+                        "SELECT 1 FROM au_ledger WHERE user_id = ? AND reason = ? LIMIT 1",
+                        (user_id, self.FOUNDER_10K_GRANT_REASON),
+                    ).fetchone()
+                    needs_sync = not bool(has_grant)
+            if needs_sync:
+                now = time.time()
+                with self._conn(exclusive=True) as con:
+                    fresh_u = con.execute("SELECT * FROM au_users WHERE user_id = ?", (user_id,)).fetchone()
+                    if fresh_u:
+                        self._activate_admin_if_needed(con, fresh_u, now)
         with self._conn() as con:
             u = con.execute("SELECT * FROM au_users WHERE user_id = ?", (user_id,)).fetchone()
             if not u:
